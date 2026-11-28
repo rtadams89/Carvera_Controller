@@ -1,0 +1,50 @@
+name: Quality Gate
+
+on:
+  pull_request:
+  push:
+    branches:
+      - develop
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Cache Poetry virtual environment
+        uses: actions/cache@v5
+        with:
+          path: .venv
+          key: ${{ runner.os }}-quality-py3.12-${{ hashFiles('poetry.lock') }}
+
+      - name: Install poetry and dependencies
+        uses: ./.github/actions/bootstrap-poetry
+        with:
+          os: linux
+          install-args: --only main,lint,test
+
+      - name: Install Linux prerequisites
+        run: poetry run ./scripts/install_linux_prereqs.sh
+
+      - name: Install Linux test prerequisites
+        run: sudo apt-get install -y xvfb libgl1 libgles2 libmtdev1
+
+      - name: Run quality hooks
+        run: poetry run pre-commit run --all-files
+
+      - name: Build native carve extension
+        run: poetry run python scripts/build_native.py
+
+      - name: Run tests
+        run: xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" poetry run python -m pytest tests

@@ -26,10 +26,10 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Set up Python 3.12
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: 3.12
         architecture: ${{ matrix.arch }}
@@ -69,7 +69,7 @@ jobs:
     - name: Upload unsigned artifact for SignPath
       if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
       id: upload-unsigned
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: windows-unsigned-${{ matrix.platform }}
         path: ${{ github.workspace }}/dist/carveracontroller-community-*-windows-x64.exe
@@ -77,190 +77,11 @@ jobs:
 
     - name: Upload artifact
       if: ${{ vars.SIGNPATH_ORGANIZATION_ID == '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: windows-assets-${{ matrix.platform }}
         path: ${{ github.workspace }}/dist/carveracontroller-community-*-windows-x64.exe
         retention-days: 2
-
-  build-macos-artifacts:
-    name: build-macos-${{ matrix.platform }}
-    runs-on: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ Intel, AppleSilicon ]
-        include:
-          - platform: Intel
-            image: macos-15-intel
-          - platform: AppleSilicon
-            image: macos-15
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: 3.12
-
-    - name: Install poetry and dependencies
-      uses: ./.github/actions/bootstrap-poetry
-      with:
-        os: macos
-
-    - name: Install create-dmg
-      run: brew install create-dmg
-
-    - name: Build release
-      run: |
-        if [[ $GITHUB_REF == refs/tags/* ]]; then
-          VERSION=$GITHUB_REF_NAME
-        else
-          VERSION=$(date +'%Y.%m.%d')
-        fi
-        poetry run python scripts/build.py --os macos --version "$VERSION"
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: macos-assets-${{ matrix.platform }}
-        path: ${{ github.workspace }}/dist/carveracontroller-community-*.dmg
-        retention-days: 2
-
-  build-ios-app:
-    name: build-ios
-    runs-on: macos-15
-    if: startsWith(github.ref, 'refs/heads/develop')
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Cache build directory
-      uses: actions/cache@v4
-      with:
-        path: |
-          build
-          dist
-        key: ${{ runner.os }}-ios-build-${{ hashFiles('**/poetry.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-ios-build-
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: 3.12
-
-    - name: Install poetry and dependencies
-      uses: ./.github/actions/bootstrap-poetry
-      with:
-        os: ios
-
-    - name: Build release
-      run: |
-        if [[ $GITHUB_REF == refs/tags/* ]]; then
-          VERSION=$GITHUB_REF_NAME
-        else
-          VERSION=$(date +'%Y.%m.%d')
-        fi
-        poetry run python scripts/build.py --os ios --version "$VERSION"
-
-  build-linux-artifacts:
-    name: build-linux-${{ matrix.platform }}
-    runs-on: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [x64,arm64]
-        include:
-          - platform: x64
-            image: ubuntu-22.04
-          - platform: arm64
-            image: ubuntu-22.04-arm
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: 3.12
-
-      - name: Install poetry and dependencies
-        uses: ./.github/actions/bootstrap-poetry
-        with:
-          os: linux
-
-      - name: Install Linux prerequisites
-        run: poetry run ./scripts/install_linux_prereqs.sh
-
-      - name: Build release
-        run: |
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
-            VERSION=$GITHUB_REF_NAME
-          else
-            VERSION=$(date +'%Y.%m.%d')
-          fi
-          xvfb-run poetry run python scripts/build.py --os linux --version "$VERSION"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-assets-${{ matrix.platform }}
-          path: ${{ github.workspace }}/dist/carveracontroller-community-*.appimage
-          retention-days: 2
-
-  build-pypi-artifacts:
-    name: build-python
-    runs-on: ubuntu-24.04
-    permissions:
-      id-token: write
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # all history is required for the dynamic versioning plugin
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: 3.12
-
-    - name: Install poetry and dependencies
-      uses: ./.github/actions/bootstrap-poetry
-      with:
-        os: linux
-
-    - name: Install gettext
-      run: sudo apt-get install -y gettext
-
-    - name: Build release
-      run: |
-        if [[ $GITHUB_REF == refs/tags/* ]]; then
-          VERSION=$GITHUB_REF_NAME
-        else
-          VERSION=$(date +'%Y.%m.%d')
-        fi
-        poetry run python scripts/build.py --os pypi --version "$VERSION"
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pypi-assets
-        path: ${{ github.workspace }}/dist/*.whl
-        retention-days: 2
-
-    - name: Publish package to PyPI
-      if: startsWith(github.ref, 'refs/tags/')
-      uses: pypa/gh-action-pypi-publish@release/v1
 
   build-android-artifacts:
     name: build-android
@@ -275,10 +96,10 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Cache Buildozer global directory
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/.buildozer
         key: ${{ runner.os }}-buildozer-global
@@ -286,7 +107,7 @@ jobs:
           ${{ runner.os }}-buildozer-global
 
     - name: Cache Buildozer directory in app
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: .buildozer
         key: ${{ runner.os }}-buildozer-app
@@ -294,7 +115,7 @@ jobs:
           ${{ runner.os }}-buildozer-app
 
     - name: Cache Android SDK
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/.buildozer/android/platform/android-sdk
         key: ${{ runner.os }}-android-sdk
@@ -302,7 +123,7 @@ jobs:
           ${{ runner.os }}-android-sdk
 
     - name: Set up Python 3.12
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: 3.12
 
@@ -316,7 +137,7 @@ jobs:
 
     # Set up Java 17 required by Gradle
     - name: Setup Java 17 required by Gradle
-      uses: actions/setup-java@v3
+      uses: actions/setup-java@v5
       with:
         distribution: 'temurin'  # or 'zulu', 'liberica', etc.
         java-version: '17'
@@ -337,7 +158,7 @@ jobs:
     - name: Upload unsigned APK for SignPath
       if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
       id: upload-unsigned-apk
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: android-unsigned
         path: ${{ github.workspace }}/dist/carveracontroller-community-*.apk
@@ -345,74 +166,11 @@ jobs:
 
     - name: Upload artifact
       if: ${{ vars.SIGNPATH_ORGANIZATION_ID == '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: android-assets
         path: ${{ github.workspace }}/dist/carveracontroller-community-*.apk
         retention-days: 2
-
-  build-docker-images:
-    name: build-docker-images
-    needs: [build-linux-artifacts]
-    runs-on: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: x64
-            image: ubuntu-24.04
-          - platform: arm64
-            image: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download Linux AppImage artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: linux-assets-${{ matrix.platform }}
-          path: ./artifacts/
-
-      - name: Copy AppImage to Docker build context
-        run: |
-          mkdir -p assets/packaging/Docker/artifacts/
-          cp ./artifacts/*.appimage assets/packaging/Docker/artifacts/
-
-      # TODO: Add support for more platforms with QEMU
-      # https://github.com/docker/setup-qemu-action
-      #- name: Set up QEMU
-      #  uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/carvera-controller-${{ matrix.platform }}
-          tags: |
-            type=ref,event=tag
-            type=raw,value=dev,enable=${{ github.ref == format('refs/heads/{0}', 'develop') }}
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: assets/packaging/Docker
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/${{ matrix.platform == 'x64' && 'amd64' || matrix.platform }}
 
   sign-artifacts:
     name: sign-artifacts
@@ -567,7 +325,7 @@ jobs:
 
     - name: Upload signed Windows artifact
       if: ${{ always() && !cancelled() && steps.signpath-windows.outputs.signing-request-id != '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: windows-assets-win64
         path: ${{ github.workspace }}/dist/carveracontroller-community-*-windows-x64.exe
@@ -589,20 +347,20 @@ jobs:
 
     - name: Upload signed Android artifact
       if: ${{ always() && !cancelled() && steps.signpath-apk.outputs.signing-request-id != '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: android-assets
         path: ${{ github.workspace }}/dist/carveracontroller-community-*.apk
         retention-days: 2
 
   publish-release:
-    needs: [ build-windows-artifacts, build-macos-artifacts, build-linux-artifacts, build-pypi-artifacts, build-android-artifacts, sign-artifacts ]
-    if: ${{ always() && !cancelled() && (needs.build-windows-artifacts.result == 'success' || needs.build-macos-artifacts.result == 'success' || needs.build-linux-artifacts.result == 'success' || needs.build-pypi-artifacts.result == 'success' || needs.build-android-artifacts.result == 'success') }}
+    needs: [ build-windows-artifacts, build-android-artifacts, sign-artifacts ]
+    if: ${{ always() && !cancelled() && (needs.build-windows-artifacts.result == 'success' || needs.build-android-artifacts.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Deleting the old dev release means that on the Publish release step a new dev release is created putting it in the right chronological order
       - name: Delete old dev release (dev builds only)  
@@ -616,13 +374,13 @@ jobs:
           fi
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:  # Skip downloading docker images
+        uses: actions/download-artifact@v7
+        with:
           pattern: '*-assets*'
 
       - name: Set up Python for dev release notes
         if: startsWith(github.ref, 'refs/heads/develop')
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: 3.12
 
@@ -639,14 +397,11 @@ jobs:
           git push origin dev --force
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2.2.2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: false
           files: |
             windows-assets-*/carveracontroller-community-*-windows-x64.exe
-            macos-assets-*/carveracontroller-community-*.dmg
-            linux-assets-*/carveracontroller-community-*.appimage
-            pypi-assets/*.whl
             android-assets/carveracontroller-community-*.apk
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
           body_path: ${{ startsWith(github.ref, 'refs/tags/') && 'CHANGELOG.md' || 'dev-CHANGELOG.md' }} 
