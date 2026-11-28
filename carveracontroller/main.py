@@ -55,6 +55,7 @@ if is_ios() and os.environ.get("CARVERA_UI_IDIOM") == "phone":
     except (KeyError, ValueError) as e:
         print(f"iOS density setup skipped: {e}")
 
+import csv
 import datetime
 import logging
 import sys
@@ -76,6 +77,7 @@ import platform
 import re
 import subprocess
 import tempfile
+from collections import deque
 
 import kivy.lang.builder as _kivy_builder
 import kivy.uix.widget as _kivy_widget
@@ -129,6 +131,7 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
 import carveracontroller.ui.JogAxisButton  # noqa: F401  (registers jog axis buttons)
+import carveracontroller.ui.JogStepSpinner  # noqa: F401  (registers the jog step spinner)
 import carveracontroller.ui.SquareGrid  # noqa: F401  (registers the jog pad layout)
 from carveracontroller.ui.fonts import register_arialuni
 from carveracontroller.ui.theme import SettingTheme, Theme
@@ -201,10 +204,13 @@ from carveracontroller.ui.file_browser.sources import (
     rename_local_path,
 )
 from carveracontroller.ui.file_browser.thumbnail import (
+    clamp_thumbnail_cache_size,
     is_gcode_path,
     machine_cache_key,
     thumbnail_cache_for_app,
+    thumbnails_enabled,
 )
+from carveracontroller.ui.file_sim_info.FileSimInfoPopup import FileSimInfoPopup
 from carveracontroller.ui.LocalFilePicker import open_local_file_picker
 from carveracontroller.ui.tutorial.session import demo_is_active, tutorial_blocks_motion
 from carveracontroller.ui.tutorial.tour import Tutorial, apply_demo_readout
@@ -345,6 +351,7 @@ from .GcodeViewer import (
     COLOR_SCHEME_BY_TOOL,
     COLOR_SCHEME_BY_TYPE,
     COLOR_SCHEME_BY_Z,
+    SIM_VIEW_SIMULATION,
     VISIBILITY_ALL_BUCKET_BITS,
     VISIBILITY_MAX_TOOLS,
     GCodeViewer,
@@ -367,8 +374,39 @@ from .ui.popups.set_position import (
     SetYPopup,
     SetZPopup,
 )
+from .ui.popups.tool_comp import ToolCompPopup, cutter_comp_mode_label
 
 HALT_REASON_ESTOP = 13
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+from kivy_matplotlib_widget.uix.hover_widget import add_hover
+
+from .ui.graph_controls import (  # noqa: F401  – GraphControls registers with Kivy Factory
+    GRAPH_DEFAULT_GRANULARITY,
+    GRAPH_DEFAULT_TIME_RANGE,
+    GRAPH_GRANULARITIES,
+    GRAPH_METRIC_DEFAULT_LINE1,
+    GRAPH_METRIC_DEFAULT_LINE2,
+    GRAPH_METRIC_NONE,
+    GRAPH_METRICS_BY_KEY,
+    GRAPH_TIME_RANGES,
+    GraphControls,
+    graph_metric_key_from_label,
+    graph_metric_label,
+    graph_metric_ylim,
+    graph_number_from_label,
+)
+from .ui.graph_series import format_graph_value, mrr_graph_sample, rpm_deviation_percent
+from .ui.graph_widget_twinx import StaticMatplotFigureTwinx  # noqa: F401  – registers widget with Kivy Factory
+
+matplotlib.rcParams["path.simplify"] = True
+matplotlib.rcParams["path.simplify_threshold"] = 1.0
+matplotlib.rcParams["agg.path.chunksize"] = 1000
 
 
 def load_halt_translations(tr: translation.Lang):
@@ -640,11 +678,27 @@ class FloatBox(FloatLayout):
     camera_controls = ObjectProperty(None)
     camera_view = ObjectProperty(None)
     tool_bar = ObjectProperty(None)
+    bottom_dock = ObjectProperty(None)
+    camera_toggle_btn = ObjectProperty(None)
+    graph_toggle_btn = ObjectProperty(None)
+    collapsed_peer_strip = ObjectProperty(None)
 
     def _viewer_chrome_hit(self, touch):
         if self.gcode_ctl_bar.collide_point(*touch.pos):
             return True
         if self.tool_bar is not None and self.tool_bar.collide_point(*touch.pos):
+            return True
+        if self.camera_toggle_btn is not None and self.camera_toggle_btn.collide_point(*touch.pos):
+            return True
+        if self.graph_toggle_btn is not None and self.graph_toggle_btn.collide_point(*touch.pos):
+            return True
+        if (
+            self.collapsed_peer_strip is not None
+            and self.collapsed_peer_strip.height
+            and self.collapsed_peer_strip.collide_point(*touch.pos)
+        ):
+            return True
+        if self.bottom_dock is not None and self.bottom_dock.collide_point(*touch.pos):
             return True
         if self.camera_view is not None and self.camera_view.collide_point(*touch.pos):
             return True
@@ -2454,10 +2508,10 @@ class GCodeRow(IntellisenseExplainRowMixin, RecycleDataViewBehavior, BoxLayout):
             app = App.get_running_app()
             if hasattr(app.root, "coord_popup") and app.root.coord_popup:
                 cp = app.root.coord_popup
-                if hasattr(cp, "txt_startline") and cp.txt_startline and self._resume_bind_uids[0] is not None:
-                    cp.txt_startline.funbind("text", self._resume_bind_uids[0])
-                if hasattr(cp, "cbx_startline") and cp.cbx_startline and self._resume_bind_uids[1] is not None:
-                    cp.cbx_startline.funbind("active", self._resume_bind_uids[1])
+                if hasattr(cp, "txt_startline") and cp.txt_startline and self._resume_bind_uids[0]:
+                    cp.txt_startline.unbind_uid("text", self._resume_bind_uids[0])
+                if hasattr(cp, "cbx_startline") and cp.cbx_startline and self._resume_bind_uids[1]:
+                    cp.cbx_startline.unbind_uid("active", self._resume_bind_uids[1])
             self._resume_bind_uids = None
         super().refresh_view_attrs(rv, index, data)
         self._update_is_resume_line()
@@ -2748,6 +2802,15 @@ class Makera(RelativeLayout):
     gcode_playing = BooleanProperty(False)
     gcode_cannot_visualise = BooleanProperty(False)
 
+    graph_chart = ObjectProperty()
+    camera_pane_open = BooleanProperty(False)
+    graph_pane_open = BooleanProperty(False)
+    graph_updates_paused = BooleanProperty(False)
+    graph_line1_metric = StringProperty(GRAPH_METRIC_DEFAULT_LINE1)
+    graph_line2_metric = StringProperty(GRAPH_METRIC_DEFAULT_LINE2)
+    graph_time_range = NumericProperty(GRAPH_DEFAULT_TIME_RANGE)
+    graph_granularity = NumericProperty(GRAPH_DEFAULT_GRANULARITY)
+
     probing_popup = ObjectProperty()
     coord_config = {}
 
@@ -2972,8 +3035,10 @@ class Makera(RelativeLayout):
         self.cmm_workbench_popup = None
         self.facing_popup = FacingWizardPopup()
         self.stock_settings_popup = StockSettingsPopup()
+        self.file_sim_info_popup = FileSimInfoPopup()
         self.bed_settings_popup = BedSettingsPopup()
         self.adv_calibrate_popup = AdvCalibratePopup()
+        self.tool_comp_popup = ToolCompPopup()
         self.wcs_settings_popup = WCSSettingsPopup(self.controller, self.wcs_names)
         self.set_rotation_popup = SetRotationPopup(self.controller, self.cnc)
         self.comports_drop_down = DropDown(auto_width=False, width="250dp")
@@ -3004,11 +3069,11 @@ class Makera(RelativeLayout):
         self.gcode_viewer.bind(sim_hud_text=self._on_viewer_sim_hud_text)
         self.gcode_viewer.bind(sim_hud_visible=self._on_viewer_sim_hud_visible)
         self.gcode_viewer.bind(sim_carving=self._on_viewer_sim_carving)
-        self.gcode_viewer.bind(sim_mesh_visible=self._on_viewer_sim_mesh_visible)
+        self.gcode_viewer.bind(sim_view=self._on_viewer_sim_view)
         self._on_viewer_sim_hud_text(self.gcode_viewer, self.gcode_viewer.sim_hud_text)
         self._on_viewer_sim_hud_visible(self.gcode_viewer, self.gcode_viewer.sim_hud_visible)
         self._on_viewer_sim_carving(self.gcode_viewer, self.gcode_viewer.sim_carving)
-        self._on_viewer_sim_mesh_visible(self.gcode_viewer, self.gcode_viewer.sim_mesh_visible)
+        self._on_viewer_sim_view(self.gcode_viewer, self.gcode_viewer.sim_view)
         self.gcode_viewer_display_drop_down.show_grid = self.gcode_viewer.is_grid_visible()
         self.gcode_viewer_display_drop_down.show_ghost = self.gcode_viewer.is_path_ghosted()
         self.gcode_viewer.bind(stock_visible=self._on_viewer_stock_visible)
@@ -3025,8 +3090,25 @@ class Makera(RelativeLayout):
             on_streaming=self._set_camera_streaming,
             on_reconnecting=self._set_camera_reconnecting,
         )
-        self.ids.camera_splitter.bind(collapsed=self._on_camera_splitter_collapsed)
-        self.ids.camera_splitter.collapse()
+        self._dock_restore_camera = False
+        self._dock_restore_graph = False
+        self._dock_layout_updating = False
+        self.ids.bottom_dock.bind(collapsed=self._on_bottom_dock_collapsed)
+        self.ids.bottom_dock.bind(pos=self._update_dock_toggle_buttons, size=self._update_dock_toggle_buttons)
+        self.ids.float_layout.bind(pos=self._update_dock_toggle_buttons, size=self._update_dock_toggle_buttons)
+        self.ids.bottom_dock_body.bind(width=self._update_graph_pane_max_size)
+        self.bind(camera_pane_open=self._update_dock_toggle_buttons, graph_pane_open=self._update_dock_toggle_buttons)
+        App.get_running_app().bind(supports_camera=self._update_dock_toggle_buttons)
+        self.ids.bottom_dock.collapse()
+        Clock.schedule_once(lambda dt: self._update_dock_toggle_buttons(), 0)
+
+        # init graph chart
+        self._restore_graph_options()
+        self._graph_samples = self._make_graph_samples()
+        self._init_graph_chart()
+        self._stop_graph_theme = watch_theme(self._apply_graph_theme)
+        self._graph_clock = Clock.schedule_interval(self._update_graph_chart, self.graph_granularity)
+        Clock.schedule_once(lambda dt: self._render_graph_chart(), 0)
 
         # init settings
         self.config = ConfigParser()
@@ -3046,6 +3128,7 @@ class Makera(RelativeLayout):
         self.load_theme_config()
         self.load_keyboard_shortcuts_config()
         self.load_gcode_viewer_config()
+        self.load_file_browser_config()
         self.load_pendant_config()
         self.shortcut_manager = ShortcutManager(self)
         self.shortcut_manager.install()
@@ -3305,6 +3388,29 @@ class Makera(RelativeLayout):
             tr._("G-Code Viewer"), Config, data=json.dumps(gcode_viewer_config)
         )
 
+    def load_file_browser_config(self):
+        config_def_file = os.path.join(os.path.dirname(__file__), "ui", "file_browser", "config.json")
+        try:
+            with open(config_def_file) as file:
+                file_browser_config_definition = json.load(file)
+        except Exception as e:
+            logger.error(f"Failed to load file browser config.json: {e}")
+            return
+        file_browser_config = []
+        for setting in file_browser_config_definition:
+            if "default" in setting:
+                Config.setdefault(setting["section"], setting["key"], setting["default"])
+                setting.pop("default", None)
+            file_browser_config.append(setting)
+        if Config.has_option("carvera", "file_browser_thumbnail_cache_size"):
+            raw_size = Config.get("carvera", "file_browser_thumbnail_cache_size")
+            clamped_size = str(clamp_thumbnail_cache_size(raw_size))
+            if raw_size != clamped_size:
+                Config.set("carvera", "file_browser_thumbnail_cache_size", clamped_size)
+        self.config_popup.settings_panel.add_json_panel(
+            tr._("File browser"), Config, data=json.dumps(file_browser_config)
+        )
+
     def load_pendant_config(self):
         config_def_file = os.path.join(os.path.dirname(__file__), "pendant_config.json")
         with open(config_def_file) as file:
@@ -3514,6 +3620,11 @@ class Makera(RelativeLayout):
         popup.has_off_axis_y = bool(App.get_running_app().has_off_axis_y)
         popup.open()
 
+    def open_file_sim_info_popup(self):
+        self._pre_modal_keyboard_jog = self.keyboard_jog_control
+        self.toggle_keyboard_jog_control(True)
+        self.file_sim_info_popup.open()
+
     def open_bed_settings_popup(self):
         self._pre_modal_keyboard_jog = self.keyboard_jog_control
         self.toggle_keyboard_jog_control(True)
@@ -3670,6 +3781,13 @@ class Makera(RelativeLayout):
             self.show_message_popup(tr._("Adv Calibrate requires the Community firmware."), False)
             return
         self.adv_calibrate_popup.open()
+
+    def open_tool_comp_popup(self):
+        app = App.get_running_app()
+        if not app.is_community_firmware:
+            self.show_message_popup(tr._("Cutter compensation requires the Community firmware."), False)
+            return
+        self.tool_comp_popup.open()
 
     def open_update_popup(self):
         self.upgrade_popup.open()
@@ -5471,6 +5589,8 @@ class Makera(RelativeLayout):
         return None, None
 
     def _ingest_machine_gcode_thumbnail(self, remote_path, local_path):
+        if not thumbnails_enabled():
+            return
         if self.file_popup.firmware_mode or self.downloading_config or self.backing_up_config:
             return
         if not is_gcode_path(remote_path) and not is_gcode_path(local_path):
@@ -5492,6 +5612,8 @@ class Makera(RelativeLayout):
         self._pending_machine_thumb = (os.path.normpath(remote_path or ""), source_file)
 
     def flush_pending_machine_thumbnail(self):
+        if not thumbnails_enabled():
+            return
         pending = self._pending_machine_thumb
         if not pending:
             return
@@ -6853,12 +6975,8 @@ class Makera(RelativeLayout):
             # If it is a compressed ''.lz' file, wait for the decompression to complete.
             if self.uploading_file.endswith(".lz") and getattr(self, "_batch_kind", None) != "upload":
                 self.log = logging.getLogger("File.Decompress")
-                self.decompstatus = True
                 os.remove(self.uploading_file)
-                self.decomptime = time.time()
-                Clock.schedule_once(
-                    partial(self.progressStart, tr._("Decompressing") + "\n%s" % displayname, False), 0.2
-                )
+                Clock.schedule_once(partial(self._start_decompress_wait, displayname), 0.2)
             elif self.uploading_file.endswith(".lz"):
                 self.log = logging.getLogger("File.Decompress")
                 self.decompstatus = True
@@ -6979,6 +7097,13 @@ class Makera(RelativeLayout):
         else:
             self.progress_popup.btn_cancel.disabled = True
         self.progress_popup.open()
+
+    def _start_decompress_wait(self, displayname, *args):
+        # The machine reports decompress progress before "upload success", so a small file can be
+        # finished already. Watch for it only once the popup is open, so the finish closes this popup.
+        self.progressStart(tr._("Decompressing") + "\n%s" % displayname, False)
+        self.decomptime = time.time()
+        self.decompstatus = True
 
     def _schedule_progress_finish(self, delay=0):
         """Close the progress popup later, unless a newer transfer has already taken it."""
@@ -7311,6 +7436,397 @@ class Makera(RelativeLayout):
                 self.pending_decompress_callback = None
                 # Schedule callback with a short delay to ensure decompression is fully complete
                 Clock.schedule_once(lambda dt: callback(), 0.1)
+
+    # -----------------------------------------------------------------------
+    class _GraphValueFormatter(mticker.Formatter):
+        """Tick and hover text without scientific notation."""
+
+        def __call__(self, value, pos=None):
+            return format_graph_value(value)
+
+        def format_data(self, value):
+            return format_graph_value(value)
+
+        def format_data_short(self, value):
+            return format_graph_value(value)
+
+    def _init_graph_chart(self):
+        fs = dp(8) * 1.2
+        fig, ax1 = plt.subplots(1, 1)
+        fig.set_tight_layout({"pad": 0.4})
+        ax2 = ax1.twinx()
+
+        (self._graph_line1,) = ax1.plot([], [], linewidth=1.5)
+        (self._graph_line2,) = ax2.plot([], [], linewidth=1.5)
+
+        ax1.set_xlabel("Time (s)", fontsize=fs)
+        for ax in (ax1, ax2):
+            ax.tick_params(labelsize=fs)
+            ax.spines["top"].set_visible(False)
+        self._sync_graph_hover_labels()
+        # Plain decimals. The default short formatter writes low RPM as 5e+02.
+        number_format = self._GraphValueFormatter()
+        ax1.xaxis.set_major_formatter(number_format)
+        ax1.yaxis.set_major_formatter(number_format)
+        ax2.yaxis.set_major_formatter(number_format)
+        self.graph_chart.cursor_xaxis_formatter = number_format
+        self.graph_chart.cursor_yaxis_formatter = number_format
+        self.graph_chart.cursor_yaxis2_formatter = number_format
+
+        # Register the series before the figure is assigned so the hover can see
+        # them. The hover chip is moved onto the overlay; leaving it in the plot's
+        # BoxLayout would steal width from the chart.
+        self.graph_chart.auto_cursor = True
+        self.graph_chart.figure = fig
+        self.graph_chart.xmin = -self.graph_time_range
+        self.graph_chart.xmax = 0
+        self._attach_graph_hover()
+        self._apply_graph_theme(get_theme())
+
+    def _attach_graph_hover(self):
+        chart = self.graph_chart
+        if chart is None or chart.hover_instance is not None:
+            return
+        add_hover(chart, mode="desktop", hover_type="compare", label_x="Time (s)", label_y="Value")
+        hover = chart.hover_instance
+        box = chart.parent
+        overlay = None if box is None else box.parent
+        if hover is None or box is None or overlay is None or hover.parent is not box:
+            return
+        box.remove_widget(hover)
+        overlay.add_widget(hover)
+
+    def _apply_graph_theme(self, theme):
+        """Repaint the monitoring chart from the live theme."""
+        fig = None if getattr(self, "graph_chart", None) is None else self.graph_chart.figure
+        if fig is None or len(fig.axes) < 2 or getattr(self, "_graph_line1", None) is None:
+            return
+        background = tuple(theme.graph_bg)
+        axis = tuple(theme.graph_axis)
+        spine = tuple(theme.graph_spine)
+        fig.patch.set_facecolor(background)
+        for item in fig.axes:
+            item.set_facecolor(background)
+            item.tick_params(colors=axis)
+            item.xaxis.label.set_color(axis)
+            for name in ("bottom", "left", "right"):
+                item.spines[name].set_color(spine)
+        self._graph_line1.set_color(tuple(theme.graph_line_1))
+        self._graph_line2.set_color(tuple(theme.graph_line_2))
+        hover = getattr(self.graph_chart, "hover_instance", None)
+        if hover is not None:
+            text = tuple(theme.text)
+            hover.text_color = text
+            hover.background_color = tuple(theme.graph_panel)
+            for child in getattr(hover, "children_list", []):
+                child.text_color = text
+            self._apply_graph_hover_line_color(hover, tuple(theme.graph_cursor))
+        self._style_graph_axes()
+        self._render_graph_chart()
+
+    def _style_graph_axes(self):
+        fig = None if self.graph_chart is None else self.graph_chart.figure
+        if fig is None or len(fig.axes) < 2:
+            return
+        theme = get_theme()
+        fs = dp(8) * 1.2
+        self._style_graph_axis(fig.axes[0], self.graph_line1_metric, tuple(theme.graph_line_1), "left", fs)
+        self._style_graph_axis(fig.axes[1], self.graph_line2_metric, tuple(theme.graph_line_2), "right", fs)
+
+    # -----------------------------------------------------------------------
+    def _style_graph_axis(self, ax, metric_key, color, side, fs):
+        metric = GRAPH_METRICS_BY_KEY.get(metric_key)
+        visible = metric is not None and metric.visible
+        ax.set_ylabel(tr._(metric.ylabel) if visible and metric.ylabel else "", fontsize=fs)
+        ax.yaxis.label.set_color(color)
+        hidden = tuple(get_theme().graph_spine)
+        ax.tick_params(
+            axis="y",
+            colors=color if visible else hidden,
+            labelsize=fs,
+            labelleft=(side == "left" and visible),
+            labelright=(side == "right" and visible),
+        )
+
+    def _graph_sample_count(self):
+        gran = float(self.graph_granularity) or 1.0
+        return max(1, round(float(self.graph_time_range) / gran))
+
+    def _make_graph_samples(self, previous=None):
+        maxlen = self._graph_sample_count()
+        samples = {}
+        for key, metric in GRAPH_METRICS_BY_KEY.items():
+            if not metric.visible:
+                continue
+            old = list(previous[key]) if previous and key in previous else []
+            samples[key] = deque(old[-maxlen:], maxlen=maxlen)
+        return samples
+
+    def _apply_graph_window(self, keep_samples=True):
+        self._graph_samples = self._make_graph_samples(self._graph_samples if keep_samples else None)
+        if self.graph_chart is not None:
+            self.graph_chart.xmin = -self.graph_time_range
+        clock = getattr(self, "_graph_clock", None)
+        if clock is not None:
+            clock.cancel()
+        self._graph_clock = Clock.schedule_interval(self._update_graph_chart, self.graph_granularity)
+        self._render_graph_chart()
+
+    # -----------------------------------------------------------------------
+    def set_graph_line_metric(self, line, label):
+        key = graph_metric_key_from_label(label)
+        attr = "graph_line1_metric" if line == 1 else "graph_line2_metric"
+        if getattr(self, attr) == key:
+            return
+        setattr(self, attr, key)
+        self._persist_graph_options()
+        self._sync_graph_hover_labels()
+        self._style_graph_axes()
+        self._render_graph_chart()
+
+    def _sync_graph_hover_labels(self):
+        """Name each series on the compare hover so both values are labeled."""
+        line1 = getattr(self, "_graph_line1", None)
+        line2 = getattr(self, "_graph_line2", None)
+        if line1 is None or line2 is None:
+            return
+        line1.set_label(graph_metric_label(self.graph_line1_metric))
+        line2.set_label(graph_metric_label(self.graph_line2_metric))
+        if line1.get_label() == line2.get_label():
+            line2.set_label(f"{line2.get_label()} (2)")
+        chart = getattr(self, "graph_chart", None)
+        hover = None if chart is None else getattr(chart, "hover_instance", None)
+        if hover is None or not hasattr(hover, "create_child") or not chart.lines:
+            return
+        hover.create_child(chart.lines)
+        text = tuple(get_theme().text)
+        hover.text_color = text
+        for child in hover.children_list:
+            child.text_color = text
+        self._apply_graph_hover_line_color(hover, tuple(get_theme().graph_cursor))
+
+    def _apply_graph_hover_line_color(self, hover, color):
+        """The compare-hover guide is a fixed blue in the library rule."""
+        for instruction in hover.canvas.after.children:
+            if isinstance(instruction, Color):
+                instruction.rgba = color
+                return
+
+    def set_graph_setting(self, setting, label):
+        if setting in ("line1", "line2"):
+            self.set_graph_line_metric(1 if setting == "line1" else 2, label)
+            return
+        if setting == "time_range":
+            value = graph_number_from_label(label, GRAPH_TIME_RANGES)
+            if value is None or abs(value - self.graph_time_range) < 1e-9:
+                return
+            self.graph_time_range = value
+            self._persist_graph_options()
+            self._apply_graph_window()
+            return
+        if setting == "granularity":
+            value = graph_number_from_label(label, GRAPH_GRANULARITIES)
+            if value is None or abs(value - self.graph_granularity) < 1e-9:
+                return
+            self.graph_granularity = value
+            self._persist_graph_options()
+            self._apply_graph_window(keep_samples=False)
+
+    def _stored_graph_metric(self, option, default):
+        if not Config.has_option("carvera", option):
+            return default
+        key = Config.get("carvera", option)
+        if key in GRAPH_METRICS_BY_KEY:
+            return key
+        return default
+
+    def _stored_graph_number(self, option, allowed, default):
+        if not Config.has_option("carvera", option):
+            return default
+        try:
+            parsed = float(Config.get("carvera", option))
+        except (TypeError, ValueError):
+            return default
+        for value in allowed:
+            if abs(float(value) - parsed) < 1e-9:
+                return value
+        return default
+
+    def _restore_graph_options(self):
+        self.graph_line1_metric = self._stored_graph_metric("graph_line1", GRAPH_METRIC_DEFAULT_LINE1)
+        self.graph_line2_metric = self._stored_graph_metric("graph_line2", GRAPH_METRIC_DEFAULT_LINE2)
+        self.graph_time_range = self._stored_graph_number(
+            "graph_time_range", GRAPH_TIME_RANGES, GRAPH_DEFAULT_TIME_RANGE
+        )
+        self.graph_granularity = self._stored_graph_number(
+            "graph_granularity", GRAPH_GRANULARITIES, GRAPH_DEFAULT_GRANULARITY
+        )
+        self._graph_options_ready = True
+
+    def _persist_graph_options(self):
+        if not getattr(self, "_graph_options_ready", False):
+            return
+        Config.set("carvera", "graph_line1", self.graph_line1_metric)
+        Config.set("carvera", "graph_line2", self.graph_line2_metric)
+        Config.set("carvera", "graph_time_range", str(self.graph_time_range))
+        Config.set("carvera", "graph_granularity", str(self.graph_granularity))
+        Config.write()
+
+    # -----------------------------------------------------------------------
+    def _close_graph_controls(self):
+        controls = self.ids.get("graph_controls")
+        if controls is not None:
+            controls.adjust_open = False
+
+    # -----------------------------------------------------------------------
+    def _cnc_float(self, name):
+        try:
+            value = CNC.vars.get(name, 0)
+            if value is None:
+                return 0.0
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _graph_metric_sample(self, metric):
+        if metric.key == "rpm_deviation":
+            return rpm_deviation_percent(self._cnc_float("curspindle"), self._cnc_float("tarspindle"))
+        if metric.key == "mrr":
+            return self._graph_mrr_sample()
+        return self._cnc_float(metric.cnc_var)
+
+    def _graph_mrr_sample(self):
+        app = App.get_running_app()
+        if not (app and getattr(app, "playing", False)):
+            return mrr_graph_sample(None, 100.0)
+        viewer = getattr(self, "gcode_viewer", None)
+        if viewer is None or not hasattr(viewer, "get_sim_mrr_at_playhead"):
+            return mrr_graph_sample(None, 100.0)
+        ov = CNC.vars.get("OvFeed", 100) or 100
+        try:
+            ov = float(ov)
+        except (TypeError, ValueError):
+            ov = 100.0
+        return mrr_graph_sample(viewer.get_sim_mrr_at_playhead(), ov)
+
+    # -----------------------------------------------------------------------
+    def _update_graph_chart(self, *_args):
+        for key, metric in GRAPH_METRICS_BY_KEY.items():
+            if not metric.visible or key not in self._graph_samples:
+                continue
+            self._graph_samples[key].append(self._graph_metric_sample(metric))
+        if self.graph_pane_open and not self.graph_updates_paused:
+            self._render_graph_chart()
+
+    # -----------------------------------------------------------------------
+    def _render_graph_chart(self):
+        if self.graph_updates_paused:
+            return
+        if self.graph_chart is None or getattr(self, "_graph_line1", None) is None:
+            return
+        n = max((len(samples) for samples in self._graph_samples.values()), default=0)
+        gran = float(self.graph_granularity)
+        times = [-(n - 1 - i) * gran for i in range(n)] if n else []
+        self.graph_chart.xmin = -self.graph_time_range
+        self._render_graph_line(self._graph_line1, self.graph_line1_metric, times, "ymin", "ymax")
+        self._render_graph_line(self._graph_line2, self.graph_line2_metric, times, "ymin2", "ymax2")
+        self.graph_chart.home()
+        self.graph_chart.refresh_hover()
+
+    def save_monitoring_graph(self):
+        """Ask for a folder, then write the current chart image and a CSV of samples."""
+
+        def on_confirm(popup, dest):
+            popup.dismiss()
+            folder = dest if os.path.isdir(dest) else os.path.dirname(dest)
+            self._write_monitoring_graph(folder)
+
+        open_local_file_picker(
+            title=tr._("Choose where to save the monitoring graph"),
+            on_confirm=on_confirm,
+            confirm_label=tr._("Select"),
+            size_hint=(0.82, 0.85),
+            folder_only=True,
+        )
+
+    def _write_monitoring_graph(self, folder):
+        """Write the graph as it is now, including a paused trace. Does not take a new sample."""
+        fig = None if self.graph_chart is None else self.graph_chart.figure
+        if fig is None:
+            self.show_message_popup(tr._("The monitoring graph is not ready to save."), False)
+            return
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        base = os.path.join(folder, f"monitoring-graph-{stamp}")
+        image_path = base + ".png"
+        csv_path = base + ".csv"
+        try:
+            fig.savefig(image_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+            self._write_monitoring_graph_csv(csv_path)
+        except Exception as error:
+            logger.exception("failed to save monitoring graph")
+            self.show_message_popup(tr._("Could not save the monitoring graph.") + f"\n{error}", False)
+            return
+        self.show_message_popup(
+            tr._("Saved the monitoring graph.") + f"\n{os.path.basename(image_path)}\n{os.path.basename(csv_path)}",
+            False,
+        )
+
+    def _write_monitoring_graph_csv(self, path):
+        samples = (
+            self._graph_paused_samples
+            if self.graph_updates_paused and getattr(self, "_graph_paused_samples", None) is not None
+            else getattr(self, "_graph_samples", None) or {}
+        )
+        keys = [
+            key
+            for key, metric in GRAPH_METRICS_BY_KEY.items()
+            if metric.visible and key in samples and len(samples[key])
+        ]
+        count = max((len(samples[key]) for key in keys), default=0)
+        step = float(self.graph_granularity) or 1.0
+
+        def csv_number(value):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return ""
+            if number != number or number in (float("inf"), float("-inf")):
+                return ""
+            text = f"{number:.6f}".rstrip("0").rstrip(".")
+            return "0" if text in ("", "-") else text
+
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Time (s)", *[graph_metric_label(key) for key in keys]])
+            for index in range(count):
+                row = [f"{-(count - 1 - index) * step:.3f}"]
+                for key in keys:
+                    series = samples[key]
+                    sample_index = index - (count - len(series))
+                    if sample_index < 0:
+                        row.append("")
+                    else:
+                        row.append(csv_number(series[sample_index]))
+                writer.writerow(row)
+
+    # -----------------------------------------------------------------------
+    def _render_graph_line(self, line, metric_key, times, ymin_attr, ymax_attr):
+        metric = GRAPH_METRICS_BY_KEY.get(metric_key)
+        if metric is None or not metric.visible:
+            line.set_visible(False)
+            line.set_data([], [])
+            return
+        samples = list(self._graph_samples[metric.key])
+        finite = [sample for sample in samples if sample == sample]
+        ymin, ymax = graph_metric_ylim(metric.key, finite or None)
+        setattr(self.graph_chart, ymin_attr, ymin)
+        setattr(self.graph_chart, ymax_attr, ymax)
+        if not finite:
+            line.set_visible(False)
+            line.set_data([], [])
+            return
+        line.set_visible(True)
+        line.set_data(times, samples)
 
     # -----------------------------------------------------------------------
     def updateStatus(self, *args):
@@ -7682,6 +8198,10 @@ class Makera(RelativeLayout):
                 else:
                     self.tool_data_view.main_text = "{:.0f}".format(CNC.vars["tool"])
             self.tool_drop_down.status_wpvoltage.value = "{:.2f}v".format(CNC.vars["wpvoltage"])
+            self.tool_drop_down.status_comp_mode.value = cutter_comp_mode_label(int(CNC.vars["cutter_comp_mode"]))
+            self.tool_drop_down.status_tool_dia.value = "{:.3f}".format(CNC.vars["tool_diameter"])
+            self.tool_drop_down.status_tool_wear.value = "{:.3f}".format(CNC.vars["tool_diameter_wear"])
+            self.tool_data_view.scale = 80.0 if int(CNC.vars["cutter_comp_mode"]) != 0 else 100.0
 
             self.tool_data_view.active = CNC.vars["atc_state"] in [1, 2, 3]
 
@@ -8018,6 +8538,7 @@ class Makera(RelativeLayout):
             self.diagnose_popup.st_atc_home.state = CNC.vars["st_atc_home"]
             self.diagnose_popup.st_tool_sensor.state = CNC.vars["st_tool_sensor"]
             self.diagnose_popup.st_e_stop.state = CNC.vars["st_e_stop"]
+
         except:
             logger.error(sys.exc_info()[1])
 
@@ -8837,7 +9358,42 @@ class Makera(RelativeLayout):
             self.show_playbar_tool_change_markers = raw_enabled not in ("0", "false", "False")
             self._apply_tool_change_markers()
 
+        self._apply_file_browser_setting_changes()
+
         self.controller_setting_change_list.clear()
+
+    def _apply_file_browser_setting_changes(self):
+        changes = self.controller_setting_change_list
+        size_changed = "file_browser_thumbnail_cache_size" in changes
+        thumbs_changed = "file_browser_thumbnails" in changes
+        if not size_changed and not thumbs_changed:
+            return
+        if size_changed:
+            raw_size = changes["file_browser_thumbnail_cache_size"]
+            clamped = clamp_thumbnail_cache_size(raw_size)
+            if str(raw_size) != str(clamped):
+                clamped_text = str(clamped)
+                Config.set("carvera", "file_browser_thumbnail_cache_size", clamped_text)
+                Config.write()
+                settings = getattr(self, "config_popup", None)
+                if settings is not None:
+                    for widget in settings._all_setting_items():
+                        if widget.section == "carvera" and widget.key == "file_browser_thumbnail_cache_size":
+                            widget.value = clamped_text
+                            break
+            cache = self._gcode_thumbnail_cache()
+            if cache is not None:
+                cache.set_max_images(clamped)
+        popup = getattr(self, "file_popup", None)
+        if popup is None:
+            return
+        enabled = thumbnails_enabled()
+        if thumbs_changed and enabled:
+            self.flush_pending_machine_thumbnail()
+        popup.apply_thumbnail_preferences(
+            previews_toggled_on=thumbs_changed and enabled,
+            previews_enabled=enabled,
+        )
 
     # -----------------------------------------------------------------------
     def open_setting_restore_confirm_popup(self):
@@ -9022,10 +9578,10 @@ class Makera(RelativeLayout):
         if hud is not None:
             hud.carving = bool(carving)
 
-    def _on_viewer_sim_mesh_visible(self, _instance, visible):
+    def _on_viewer_sim_view(self, _instance, mode):
         hud = getattr(self, "sim_stats_hud", None)
         if hud is not None:
-            hud.mesh_visible = bool(visible)
+            hud.view_mode = str(mode or SIM_VIEW_SIMULATION)
 
     def _on_viewer_stock_visible(self, _instance, visible):
         """Keep the Stock menu item highlight in sync with viewer visibility."""
@@ -9096,25 +9652,199 @@ class Makera(RelativeLayout):
 
     # -----------------------------------------------------------------------
     def toggle_camera_stream(self):
-        splitter = self.ids.get("camera_splitter")
-        if splitter is not None:
-            splitter.toggle_collapsed()
+        self.toggle_camera_pane()
+
+    # -----------------------------------------------------------------------
+    def toggle_camera_pane(self):
+        if not App.get_running_app().supports_camera:
+            return
+        self.camera_pane_open = not self.camera_pane_open
+        self._dock_restore_camera = self.camera_pane_open
+        if self.graph_pane_open:
+            self._dock_restore_graph = True
+        self._sync_camera_stream()
+        self._apply_bottom_dock_layout()
+
+    # -----------------------------------------------------------------------
+    def toggle_graph_updates(self):
+        """Freeze the display, or show the samples recorded while it was frozen."""
+        self.graph_updates_paused = not self.graph_updates_paused
+        if self.graph_updates_paused:
+            self._graph_paused_samples = {key: list(series) for key, series in self._graph_samples.items()}
+            return
+        self._graph_paused_samples = None
+        if self.graph_pane_open:
+            self._render_graph_chart()
+
+    def toggle_graph_pane(self):
+        self.graph_pane_open = not self.graph_pane_open
+        self._dock_restore_graph = self.graph_pane_open
+        if self.camera_pane_open:
+            self._dock_restore_camera = True
+        self._apply_bottom_dock_layout()
+        if self.graph_pane_open:
+            Clock.schedule_once(lambda dt: self._render_graph_chart(), 0)
+        else:
+            self._close_graph_controls()
+
+    # -----------------------------------------------------------------------
+    def _sync_camera_stream(self):
+        app = App.get_running_app()
+        if self.camera_pane_open and app.supports_camera:
+            if not self.camera_stream.is_streaming():
+                self.camera_stream.start(self.controller.connection_address.split(":")[0])
             return
         if self.camera_stream.is_streaming():
             self.camera_stream.stop()
-        elif App.get_running_app().supports_camera:
-            self.camera_stream.start(self.controller.connection_address.split(":")[0])
+        controls = self.ids.get("camera_controls")
+        if controls is not None:
+            controls.adjust_open = False
 
     # -----------------------------------------------------------------------
-    def _on_camera_splitter_collapsed(self, _splitter, collapsed):
+    def _on_bottom_dock_collapsed(self, _dock, collapsed):
+        if self._dock_layout_updating:
+            return
         if collapsed:
-            if self.camera_stream.is_streaming():
-                self.camera_stream.stop()
-            controls = self.ids.get("camera_controls")
-            if controls is not None:
-                controls.adjust_open = False
-        elif App.get_running_app().supports_camera and not self.camera_stream.is_streaming():
-            self.camera_stream.start(self.controller.connection_address.split(":")[0])
+            self._dock_restore_camera = self.camera_pane_open
+            self._dock_restore_graph = self.graph_pane_open
+            self.camera_pane_open = False
+            self.graph_pane_open = False
+            self._sync_camera_stream()
+            self._close_graph_controls()
+            self._apply_bottom_dock_layout()
+            return
+        if not self.camera_pane_open and not self.graph_pane_open:
+            app = App.get_running_app()
+            self.camera_pane_open = bool(self._dock_restore_camera and app.supports_camera)
+            self.graph_pane_open = bool(self._dock_restore_graph)
+            if not self.camera_pane_open and not self.graph_pane_open:
+                self.graph_pane_open = True
+        self._sync_camera_stream()
+        self._apply_bottom_dock_layout()
+
+    # -----------------------------------------------------------------------
+    def _apply_bottom_dock_layout(self):
+        if self._dock_layout_updating:
+            return
+        dock = self.ids.get("bottom_dock")
+        camera_pane = self.ids.get("camera_pane")
+        graph_pane = self.ids.get("graph_pane")
+        if dock is None or camera_pane is None or graph_pane is None:
+            return
+
+        self._dock_layout_updating = True
+        try:
+            app = App.get_running_app()
+            camera_open = bool(self.camera_pane_open and app.supports_camera)
+            if self.camera_pane_open and not camera_open:
+                self.camera_pane_open = False
+            graph_open = bool(self.graph_pane_open)
+
+            if camera_open:
+                camera_pane.opacity = 1
+                camera_pane.disabled = False
+                camera_pane.size_hint_x = 1
+            else:
+                camera_pane.opacity = 0
+                camera_pane.disabled = True
+                camera_pane.size_hint_x = None
+                camera_pane.width = 0
+
+            if graph_open and camera_open:
+                graph_pane.opacity = 1
+                graph_pane.disabled = False
+                graph_pane.size_hint_x = None
+                graph_pane.strip_size = dp(5)
+                Clock.schedule_once(lambda dt: self._size_both_dock_panes(), 0)
+            elif graph_open:
+                graph_pane.opacity = 1
+                graph_pane.disabled = False
+                graph_pane.size_hint_x = 1
+                graph_pane.strip_size = 0
+                graph_pane.min_size = 0
+            else:
+                graph_pane.opacity = 0
+                graph_pane.disabled = True
+                graph_pane.size_hint_x = None
+                graph_pane.width = 0
+                graph_pane.strip_size = 0
+                graph_pane.min_size = 0
+
+            if camera_open or graph_open:
+                if dock.collapsed:
+                    dock.expand()
+            elif not dock.collapsed:
+                dock.collapse()
+
+            peer = self.ids.get("collapsed_peer_strip")
+            if peer is not None:
+                closed_needs_strip = (not camera_open and app.supports_camera) or (not graph_open and camera_open)
+                peer.height = dp(5) if camera_open != graph_open and closed_needs_strip else 0
+        finally:
+            self._dock_layout_updating = False
+        self._update_dock_toggle_buttons()
+
+    # -----------------------------------------------------------------------
+    def _size_both_dock_panes(self):
+        if not (self.camera_pane_open and self.graph_pane_open):
+            return
+        graph_pane = self.ids.get("graph_pane")
+        body = self.ids.get("bottom_dock_body")
+        if graph_pane is None or body is None:
+            return
+        self._update_graph_pane_max_size()
+        graph_pane.size_hint_x = None
+        graph_pane.width = max(graph_pane.min_size, body.width / 2)
+
+    def _update_graph_pane_max_size(self, *_args):
+        graph_pane = self.ids.get("graph_pane")
+        body = self.ids.get("bottom_dock_body")
+        if graph_pane is None or body is None:
+            return
+        min_size = dp(80)
+        if self.camera_pane_open and self.graph_pane_open:
+            graph_pane.min_size = min_size
+            graph_pane.max_size = max(min_size, body.width - min_size)
+
+    # -----------------------------------------------------------------------
+    def _update_dock_toggle_buttons(self, *_args):
+        float_layout = self.ids.get("float_layout")
+        dock = self.ids.get("bottom_dock")
+        cam_btn = self.ids.get("camera_toggle_btn")
+        graph_btn = self.ids.get("graph_toggle_btn")
+        if float_layout is None or dock is None or cam_btn is None or graph_btn is None:
+            return
+
+        app = App.get_running_app()
+        camera_open = bool(self.camera_pane_open and app.supports_camera)
+        graph_open = bool(self.graph_pane_open)
+        show_camera_btn = bool(app.supports_camera)
+        btn_w = dp(70)
+        btn_h = dp(28)
+
+        cam_btn.size = (btn_w if show_camera_btn else 0, btn_h)
+        graph_btn.size = (btn_w, btn_h)
+
+        # Open-pane buttons sit on the dock strip; collapsed buttons sit with
+        # their bottom edge on the parent bottom (original camera-button y).
+        strip_y = dock.top - dock.strip_size / 2 - btn_h / 2
+        bottom_y = float_layout.y
+
+        def row_x(index, count):
+            if count <= 1:
+                return float_layout.center_x - btn_w / 2
+            gap = (float_layout.width - 2 * btn_w) / 3
+            if index == 0:
+                return float_layout.x + gap
+            return float_layout.x + 2 * gap + btn_w
+
+        if not show_camera_btn:
+            graph_btn.pos = (row_x(0, 1), strip_y if graph_open else bottom_y)
+            cam_btn.pos = (float_layout.x, bottom_y)
+            return
+
+        cam_btn.pos = (row_x(0, 2), strip_y if camera_open else bottom_y)
+        graph_btn.pos = (row_x(1, 2), strip_y if graph_open else bottom_y)
 
     # -----------------------------------------------------------------------
     def _detect_camera(self, host, probe):
@@ -9127,13 +9857,10 @@ class Makera(RelativeLayout):
         if probe != self.camera_probe:
             return
         App.get_running_app().supports_camera = found
-        splitter = self.ids.get("camera_splitter")
-        if splitter is None:
-            return
-        if found and splitter.collapsed:
-            splitter.height = splitter.strip_size
-        elif not found:
-            splitter.collapse()
+        if not found and self.camera_pane_open:
+            self.camera_pane_open = False
+            self._sync_camera_stream()
+            self._apply_bottom_dock_layout()
 
     # -----------------------------------------------------------------------
     def set_camera_resolution(self, label):
@@ -9170,9 +9897,9 @@ class Makera(RelativeLayout):
         blip does not come through here.
         """
         App.get_running_app().camera_streaming = streaming
-        splitter = self.ids.get("camera_splitter")
-        if splitter is not None and not streaming and not splitter.collapsed:
-            splitter.collapse()
+        if not streaming and self.camera_pane_open:
+            self.camera_pane_open = False
+            self._apply_bottom_dock_layout()
 
     # -----------------------------------------------------------------------
     def _set_camera_reconnecting(self, reconnecting):
