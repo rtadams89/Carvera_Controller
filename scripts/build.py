@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 # ------ Build config ------
 APP_NAME = "Carvera-Controller-Community"
 PACKAGE_NAME = "carveracontroller"
+# Appended to versions without a suffix, to identify builds of this fork.
+FORK_VERSION_SUFFIX = "dev"
 ASSETS_FOLDER = "assets/packaging"
 
 # ------ Versionfile info ------
@@ -546,6 +548,8 @@ def main():
     os_name = args.os
     appimage = args.appimage
     package_version = args.version
+    if "-" not in package_version:
+        package_version = f"{package_version}-{FORK_VERSION_SUFFIX}"
     output_filename = PACKAGE_NAME
     versionfile_path = None
 
